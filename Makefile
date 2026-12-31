@@ -12,11 +12,12 @@
 FIRMWARE_DIR := firmware
 BUILD_DIR    := $(FIRMWARE_DIR)/build
 ESP_DIR      := $(FIRMWARE_DIR)/esp-idf
+NOPSRAM_DIR  := $(abspath $(ESP_DIR))/build-nopsram
 PYTHON       ?= python3
 
 # Quiet, repeatable: default goal builds then tests the whole stack.
 .DEFAULT_GOAL := all
-.PHONY: all ci build configure ctest pytest test eval deps clean esp32 esp32-uplink lint help
+.PHONY: all ci build configure ctest pytest test eval deps clean esp32 esp32-uplink esp32-nopsram lint help
 
 ## all: build the host firmware and run C + Python tests (default)
 all: build test
@@ -74,6 +75,14 @@ esp32:
 ## esp32-uplink: ESP32-S3 build with the full capture->AI->audio loop wired
 esp32-uplink:
 	idf.py -C $(ESP_DIR) build -DSUDONIT_RUN_UPLINK=1 -DSUDONIT_NET_SELFTEST=1
+
+## esp32-nopsram: full loop with the real camera + audio drivers, PSRAM off
+esp32-nopsram:
+	idf.py -C $(ESP_DIR) -B $(NOPSRAM_DIR) -DIDF_TARGET=esp32s3 \
+		-DSDKCONFIG=$(NOPSRAM_DIR)/sdkconfig \
+		-DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.nopsram" \
+		-DSUDONIT_RUN_UPLINK=1 -DSUDONIT_CAMERA_DRIVER=1 \
+		-DSUDONIT_AUDIO_DRIVER=1 -DSUDONIT_PROVISION_CONSOLE=1 build
 
 ## help: list available targets
 help:

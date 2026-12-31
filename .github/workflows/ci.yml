@@ -104,3 +104,10 @@ jobs:
           . "$IDF_PATH/export.sh"
           idf.py -C firmware/esp-idf fullclean
           idf.py -C firmware/esp-idf build -DSUDONIT_RUN_UPLINK=1 -DSUDONIT_NET_SELFTEST=1
+
+      - name: Build firmware (real camera + audio drivers, no PSRAM)
+        # The other builds link the driver stubs; this one compiles the real ones.
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          make esp32-nopsram

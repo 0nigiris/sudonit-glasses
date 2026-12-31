@@ -3,7 +3,6 @@
 
 #include "device.h"
 
-#include <stdlib.h>
 #include <time.h>
 
 #include "sudonit/hal/audio.h"
@@ -82,9 +81,19 @@ sd_err_t sd_device_capture_cycle(sd_device_status_t *status) {
     return SD_OK;
 }
 
-/* Receive the audio downlink described by `begin_json` and play it through the
- * audio HAL. The PCM is heap-buffered (a full utterance can be tens of KB) and
- * freed before returning. Returns SD_OK once the utterance has been played. */
+/* sd_audio_chunk_fn: play one chunk of 16-bit PCM. ctx is the channel count. */
+static sd_err_t play_chunk(void *ctx, const uint8_t *pcm, size_t len) {
+    size_t frame_bytes = 2u * *(const uint32_t *)ctx;
+    if (len % frame_bytes != 0) {
+        return SD_ERR_IO; /* a chunk must hold whole audio frames */
+    }
+    return sd_audio_play_pcm((const int16_t *)pcm, len / frame_bytes);
+}
+
+/* Play the audio downlink described by `begin_json` through the audio HAL, chunk
+ * by chunk as it arrives: a whole utterance is hundreds of KB, more than the
+ * internal RAM of a board without PSRAM. The blocking I2S write paces the phone
+ * through TCP flow control. Returns SD_OK once the utterance has been played. */
 static sd_err_t play_audio_downlink(sd_transport_t *t, const char *begin_json) {
     uint32_t size = 0, chunks = 0, sample_rate = 0, channels = 0;
     char sha[65];
@@ -96,33 +105,23 @@ static sd_err_t play_audio_downlink(sd_transport_t *t, const char *begin_json) {
         SD_LOGE(TAG, "uplink: malformed audio_begin");
         return SD_ERR_IO;
     }
-    if (channels == 0) {
+    if (channels == 0 || channels > 2) {
         return SD_ERR_IO;
     }
 
-    uint8_t *pcm = malloc(size ? size : 1);
-    if (!pcm) {
-        return SD_ERR_NO_MEM;
-    }
-    sd_err_t err = sd_msg_recv_audio_body(t, chunks, size, sha, pcm, size);
+    sd_err_t err = sd_audio_init(sample_rate, (uint8_t)channels);
     if (err != SD_OK) {
-        SD_LOGE(TAG, "uplink: audio body failed: %s", sd_strerror(err));
-        free(pcm);
+        SD_LOGW(TAG, "uplink: audio unavailable (%s)", sd_strerror(err));
         return err;
     }
-
-    err = sd_audio_init(sample_rate, (uint8_t)channels);
-    if (err == SD_OK) {
-        size_t frames = (size_t)size / (2u * channels); /* 16-bit samples */
-        err = sd_audio_play_pcm((const int16_t *)pcm, frames);
-        SD_LOGI(TAG, "uplink: played %zu audio frames (%u Hz, %u ch)", frames,
-                (unsigned)sample_rate, (unsigned)channels);
-    } else {
-        SD_LOGW(TAG, "uplink: audio unavailable (%s); discarding PCM",
-                sd_strerror(err));
+    err = sd_msg_recv_audio_body(t, chunks, size, sha, play_chunk, &channels);
+    if (err != SD_OK) {
+        SD_LOGE(TAG, "uplink: audio playback failed: %s", sd_strerror(err));
+        return err;
     }
-    free(pcm);
-    return err;
+    SD_LOGI(TAG, "uplink: played %u audio bytes (%u Hz, %u ch)", (unsigned)size,
+            (unsigned)sample_rate, (unsigned)channels);
+    return SD_OK;
 }
 
 sd_err_t sd_device_run_uplink(sd_transport_t *t, const char *image_id,

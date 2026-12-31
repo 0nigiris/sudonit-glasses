@@ -426,6 +426,26 @@ biggest pre-paid win — **no PSRAM/flash config change is needed**. The classic
 "PSRAM not detected because the mode is wrong" failure should not occur; confirm
 via the boot log anyway.
 
+### PSRAM fault on the first board (July 2026)
+
+The first board detects its PSRAM (`Found 8MB PSRAM device`), then hangs or resets
+on sustained access, before `app_main`. Stock `hello_world` with only octal PSRAM
+enabled fails the same way, so this project's code is not the cause. 40/80 MHz,
+ECC, single-core mode, a disabled memory test and ESP-IDF 5.2.0/5.2.5 made no
+difference. With PSRAM off the board boots normally. The likely causes are supply
+sag or a bad module; a second N16R8 board or a bench supply would tell them apart.
+
+Until then use the build without PSRAM:
+
+```bash
+make esp32-nopsram
+```
+
+It enables the real camera and audio drivers, the full loop and the provisioning
+console. Flash it with
+`idf.py -C firmware/esp-idf -B firmware/esp-idf/build-nopsram -p PORT flash monitor`.
+It compiles and links; it has not been run on the board yet.
+
 ---
 
 ## 8. Remaining hardware uncertainties (the full list)
@@ -538,9 +558,10 @@ garbage frames.
 
 ## 3. PSRAM & memory requirements
 
-- **PSRAM is mandatory.** The JPEG framebuffer is allocated in PSRAM
-  (`fb_location = CAMERA_FB_IN_PSRAM`). If PSRAM is not initialised/detected,
-  `esp_camera_init` fails. N16R8 octal PSRAM + the existing octal sdkconfig should
+- **PSRAM is needed for SVGA and up.** The default build allocates the JPEG
+  framebuffer in PSRAM and `esp_camera_init` fails without it. A build without
+  PSRAM (`make esp32-nopsram`, §7 of BOARD_RESOURCES) captures 400×296 (CIF) into
+  internal RAM, the largest JPEG size the driver supports there. N16R8 octal PSRAM + the existing octal sdkconfig should
   Just Work — confirm the boot log shows the PSRAM size.
 - **Frame size (first bring-up): `FRAMESIZE_SVGA` (800×600), JPEG, `fb_count = 1`,
   `jpeg_quality = 12`.** Deliberately modest: a single SVGA JPEG is ~20–60 KB,

@@ -13,6 +13,9 @@ idf.py -C firmware/esp-idf set-target esp32s3
 idf.py -C firmware/esp-idf build
 ```
 
+For a board without working PSRAM, `make esp32-nopsram` (from the repo root) builds
+the full loop with the real camera and audio drivers into `build-nopsram/`.
+
 ## Flash & monitor (with hardware)
 
 ```bash

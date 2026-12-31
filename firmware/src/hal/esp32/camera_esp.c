@@ -3,7 +3,8 @@
  * Target board: "ESP32-S3 N16R8 CAM + OV5640" (AliExpress A+A+A class). N16R8 =
  * 16 MB flash + 8 MB octal (OPI) PSRAM, which matches sdkconfig.defaults
  * (CONFIG_ESPTOOLPY_FLASHSIZE_16MB + CONFIG_SPIRAM_MODE_OCT). The JPEG frame
- * buffer lives in PSRAM (CAMERA_FB_IN_PSRAM) — the camera cannot work without it.
+ * buffer lives in PSRAM; a build without PSRAM (sdkconfig.nopsram) uses a smaller
+ * frame in internal RAM instead.
  *
  * HONESTY / STATUS:
  *   - This is the REAL driver, not a fake: on hardware it returns actual frames.
@@ -23,6 +24,7 @@
 #ifdef SUDONIT_CAMERA_DRIVER
 
 #include "esp_camera.h"
+#include "sdkconfig.h"
 
 #include "sudonit/log.h"
 
@@ -47,6 +49,16 @@ static const char *TAG = "camera_esp";
 #define CAM_PIN_VSYNC  6
 #define CAM_PIN_HREF   7
 #define CAM_PIN_PCLK  13
+
+/* Without PSRAM the frame must fit internal RAM; CIF is the largest JPEG size the
+ * esp32-camera driver supports there. */
+#ifdef CONFIG_SPIRAM
+#define CAM_FRAME_SIZE  FRAMESIZE_SVGA /* 800x600 */
+#define CAM_FB_LOCATION CAMERA_FB_IN_PSRAM
+#else
+#define CAM_FRAME_SIZE  FRAMESIZE_CIF /* 400x296 */
+#define CAM_FB_LOCATION CAMERA_FB_IN_DRAM
+#endif
 
 /* One outstanding frame at a time: the device captures, sends, then releases
  * before the next capture (see sd_device_run_uplink). We hold the framebuffer
@@ -85,10 +97,10 @@ sd_err_t sd_camera_init(void) {
          * size keeps a frame comfortably inside PSRAM and the pixel clock within
          * DMA bandwidth. Resolution can be raised once the path is proven. */
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_SVGA, /* 800x600 */
+        .frame_size = CAM_FRAME_SIZE,
         .jpeg_quality = 12,           /* 0..63, lower = better quality/bigger */
         .fb_count = 1,
-        .fb_location = CAMERA_FB_IN_PSRAM,
+        .fb_location = CAM_FB_LOCATION,
         .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
     };
 

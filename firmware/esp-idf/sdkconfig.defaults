@@ -11,3 +11,8 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # 8 MB octal PSRAM (N16R8) — required for camera frame buffers.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
+
+# The whole capture -> AI -> audio turn runs on the main task. Our own frames
+# alone reach ~2.5 KB (-fstack-usage), before printf and lwIP; the default 3584
+# leaves too little margin.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

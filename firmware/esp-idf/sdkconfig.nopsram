@@ -1,0 +1,3 @@
+# Overlay on sdkconfig.defaults for boards whose PSRAM is absent or faulty
+# (see "PSRAM fault" in HARDWARE.md). Used by `make esp32-nopsram`.
+CONFIG_SPIRAM=n

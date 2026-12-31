@@ -143,8 +143,9 @@ sd_err_t sd_msg_recv(sd_transport_t *t, sd_msg_type_t *type_out, char *text_out,
 }
 
 sd_err_t sd_msg_recv_audio_body(sd_transport_t *t, uint32_t chunks, uint32_t size,
-                                const char *sha_hex, uint8_t *pcm, size_t pcm_cap) {
-    if (!t || !sha_hex || (!pcm && size > 0) || pcm_cap < size) {
+                                const char *sha_hex, sd_audio_chunk_fn on_chunk,
+                                void *ctx) {
+    if (!t || !sha_hex || !on_chunk) {
         return SD_ERR_INVALID;
     }
 
@@ -156,10 +157,12 @@ sd_err_t sd_msg_recv_audio_body(sd_transport_t *t, uint32_t chunks, uint32_t siz
     }
 
     sd_err_t err = SD_OK;
-    size_t total = 0;
+    char kind = 0;
+    size_t len = 0;
+    uint32_t total = 0;
+    sd_sha256_ctx_t sha;
+    sd_sha256_init(&sha);
     for (uint32_t i = 0; i < chunks; ++i) {
-        char kind = 0;
-        size_t len = 0;
         err = sd_frame_recv(t, &kind, frame, 4 + SD_CHUNK_SIZE, &len);
         if (err != SD_OK) {
             goto done;
@@ -171,46 +174,27 @@ sd_err_t sd_msg_recv_audio_body(sd_transport_t *t, uint32_t chunks, uint32_t siz
         uint32_t seq = ((uint32_t)frame[0] << 24) | ((uint32_t)frame[1] << 16) |
                        ((uint32_t)frame[2] << 8) | (uint32_t)frame[3];
         size_t dlen = len - 4;
-        /* Compute the destination offset in 64-bit. `seq` is peer-controlled and
-         * size_t is only 32-bit on the ESP32, so `(size_t)seq * SD_CHUNK_SIZE`
-         * would wrap (seq >= 2^20 overflows 32 bits) and defeat the bounds check
-         * below — turning an out-of-range sequence number into an out-of-bounds
-         * memcpy. 64-bit math cannot overflow here (UINT32_MAX * 4096 + 4096 fits
-         * in uint64_t), so the check is sound on both the 64-bit host and the
-         * 32-bit target. */
-        uint64_t off = (uint64_t)seq * SD_CHUNK_SIZE;
-        if (off + dlen > pcm_cap) {
-            err = SD_ERR_IO; /* out-of-range sequence number */
+        if (seq != i || dlen > size - total) {
+            err = SD_ERR_IO; /* out of order, or more data than announced */
             goto done;
         }
-        if (dlen > 0) {
-            memcpy(pcm + (size_t)off, frame + 4, dlen);
-        }
-        total += dlen;
-    }
-
-    /* The closing audio_end control frame. */
-    {
-        char kind = 0;
-        size_t len = 0;
-        err = sd_frame_recv(t, &kind, frame, 4 + SD_CHUNK_SIZE, &len);
+        sd_sha256_update(&sha, frame + 4, dlen);
+        total += (uint32_t)dlen;
+        err = on_chunk(ctx, frame + 4, dlen);
         if (err != SD_OK) {
             goto done;
         }
-        if (kind != SD_KIND_JSON) {
-            err = SD_ERR_IO;
-            goto done;
-        }
     }
 
-    if (total != size) {
-        err = SD_ERR_IO;
+    /* The closing audio_end control frame. */
+    err = sd_frame_recv(t, &kind, frame, 4 + SD_CHUNK_SIZE, &len);
+    if (err != SD_OK) {
         goto done;
     }
     char hex[65];
-    sd_sha256_hex(pcm, size, hex);
-    if (strcmp(hex, sha_hex) != 0) {
-        err = SD_ERR_IO; /* corrupted in transit */
+    sd_sha256_final_hex(&sha, hex);
+    if (kind != SD_KIND_JSON || total != size || strcmp(hex, sha_hex) != 0) {
+        err = SD_ERR_IO; /* truncated or corrupted in transit */
     }
 
 done:

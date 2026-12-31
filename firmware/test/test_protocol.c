@@ -183,6 +183,21 @@ static void test_message_layer_roundtrip(void) {
 /* The phone -> glasses audio downlink: audio_begin + chunks + audio_end. The
  * device classifies audio_begin, then sd_msg_recv_audio_body reassembles and
  * SHA-verifies the PCM. Sent buffered (no thread): it fits the socket buffer. */
+struct pcm_sink {
+    uint8_t data[9000];
+    size_t len;
+};
+
+static sd_err_t collect_pcm(void *ctx, const uint8_t *pcm, size_t len) {
+    struct pcm_sink *s = ctx;
+    if (len > sizeof(s->data) - s->len) {
+        return SD_ERR_NO_MEM;
+    }
+    memcpy(s->data + s->len, pcm, len);
+    s->len += len;
+    return SD_OK;
+}
+
 static void test_audio_downlink(void) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -238,10 +253,10 @@ static void test_audio_downlink(void) {
     CHECK(size == sizeof(pcm) && cks == chunks && rate == 16000 && channels == 1,
           "audio_begin numeric fields");
 
-    uint8_t out[9000];
-    CHECK(sd_msg_recv_audio_body(device, cks, size, sha2, out, sizeof(out)) == SD_OK,
+    struct pcm_sink out = {0};
+    CHECK(sd_msg_recv_audio_body(device, cks, size, sha2, collect_pcm, &out) == SD_OK,
           "recv audio body verifies sha");
-    CHECK(memcmp(out, pcm, sizeof(pcm)) == 0, "reassembled pcm matches");
+    CHECK(out.len == sizeof(pcm) && memcmp(out.data, pcm, sizeof(pcm)) == 0, "reassembled pcm matches");
 
     sd_transport_close(device);
     sd_transport_close(phone);

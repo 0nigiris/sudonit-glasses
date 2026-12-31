@@ -31,7 +31,9 @@ static const char *TAG = "net_esp";
 
 static EventGroupHandle_t s_net_events;
 static int s_retries;
-static int s_started; /* guards repeated init / safe sd_net_stop */
+static esp_netif_t *s_netif;
+static int s_inited;           /* one-time stack/driver init done */
+static volatile int s_started; /* Wi-Fi should be up; read by the event task */
 
 static void net_event_handler(void *arg, esp_event_base_t base, int32_t id,
                               void *data) {
@@ -40,6 +42,10 @@ static void net_event_handler(void *arg, esp_event_base_t base, int32_t id,
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupClearBits(s_net_events, NET_CONNECTED_BIT);
+        if (!s_started) {
+            return; /* we are the ones stopping it */
+        }
         if (s_retries < NET_MAX_RETRY) {
             ++s_retries;
             SD_LOGW(TAG, "Wi-Fi disconnected; retry %d/%d", s_retries, NET_MAX_RETRY);
@@ -55,6 +61,39 @@ static void net_event_handler(void *arg, esp_event_base_t base, int32_t id,
     }
 }
 
+/* One-time setup of the TCP/IP stack and the Wi-Fi driver. Safe to call again
+ * after a partial failure: each step tolerates having been done already. */
+static sd_err_t net_init_once(void) {
+    if (s_inited) {
+        return SD_OK;
+    }
+    if (!s_net_events && !(s_net_events = xEventGroupCreate())) {
+        return SD_ERR_NO_MEM;
+    }
+    if (esp_netif_init() != ESP_OK) {
+        return SD_ERR_IO;
+    }
+    esp_err_t e = esp_event_loop_create_default();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { /* INVALID_STATE: exists */
+        return SD_ERR_IO;
+    }
+    if (!s_netif && !(s_netif = esp_netif_create_default_wifi_sta())) {
+        return SD_ERR_IO;
+    }
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&init_cfg) != ESP_OK) {
+        return SD_ERR_IO;
+    }
+    if (esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, net_event_handler,
+                                   NULL) != ESP_OK ||
+        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, net_event_handler,
+                                   NULL) != ESP_OK) {
+        return SD_ERR_IO;
+    }
+    s_inited = 1;
+    return SD_OK;
+}
+
 sd_err_t sd_net_start(const sd_config_t *cfg) {
     if (!cfg) {
         return SD_ERR_INVALID;
@@ -64,33 +103,19 @@ sd_err_t sd_net_start(const sd_config_t *cfg) {
         return SD_ERR_INVALID;
     }
     if (s_started) {
-        return SD_OK;
+        if (xEventGroupGetBits(s_net_events) & NET_CONNECTED_BIT) {
+            return SD_OK;
+        }
+        sd_net_stop(); /* link was lost for good: start over */
     }
 
     SD_LOGI(TAG, "starting Wi-Fi STA: ssid=%s password=%s", cfg->wifi_ssid,
             cfg->wifi_password[0] ? "(set)" : "(unset)");
 
-    s_net_events = xEventGroupCreate();
-    if (!s_net_events) {
-        return SD_ERR_NO_MEM;
+    sd_err_t err = net_init_once();
+    if (err != SD_OK) {
+        return err;
     }
-
-    /* TCP/IP stack + default event loop + default STA netif. */
-    if (esp_netif_init() != ESP_OK ||
-        esp_event_loop_create_default() != ESP_OK) {
-        return SD_ERR_IO;
-    }
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    if (esp_wifi_init(&init_cfg) != ESP_OK) {
-        return SD_ERR_IO;
-    }
-
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                        net_event_handler, NULL, NULL);
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                        net_event_handler, NULL, NULL);
 
     wifi_config_t wifi_cfg;
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
@@ -100,12 +125,15 @@ sd_err_t sd_net_start(const sd_config_t *cfg) {
     strncpy((char *)wifi_cfg.sta.password, cfg->wifi_password,
             sizeof(wifi_cfg.sta.password) - 1);
 
+    xEventGroupClearBits(s_net_events, NET_CONNECTED_BIT | NET_FAILED_BIT);
+    s_retries = 0;
+    s_started = 1;
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
         esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg) != ESP_OK ||
         esp_wifi_start() != ESP_OK) {
+        sd_net_stop();
         return SD_ERR_IO;
     }
-    s_started = 1;
 
     /* Block until connected, failed, or timed out. */
     EventBits_t bits = xEventGroupWaitBits(
@@ -117,6 +145,7 @@ sd_err_t sd_net_start(const sd_config_t *cfg) {
     }
     SD_LOGE(TAG, "Wi-Fi did not connect (%s)",
             (bits & NET_FAILED_BIT) ? "auth/assoc failed" : "timeout");
+    sd_net_stop(); /* so the next sd_net_start really tries again */
     return SD_ERR_IO;
 }
 
@@ -124,9 +153,10 @@ void sd_net_stop(void) {
     if (!s_started) {
         return;
     }
+    s_started = 0; /* first: the disconnect below must not trigger a reconnect */
     esp_wifi_disconnect();
     esp_wifi_stop();
-    s_started = 0;
+    xEventGroupClearBits(s_net_events, NET_CONNECTED_BIT);
 }
 
 const char *sd_net_backend(void) {
