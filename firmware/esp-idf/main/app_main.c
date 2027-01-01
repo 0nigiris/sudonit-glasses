@@ -32,6 +32,11 @@
 #include "sudonit/protocol/messages.h"
 #endif
 
+#ifdef SUDONIT_PROVISION_CONSOLE
+#include "driver/uart.h"
+#include "esp_vfs_dev.h"
+#endif
+
 static const char *TAG = "app_main";
 
 void app_main(void) {
@@ -145,7 +150,15 @@ void app_main(void) {
     /* Recovery/provisioning channel: drop into the serial console over the UART.
      * ESP-IDF maps stdio to the console UART, so the same REPL used on the host
      * runs unchanged here. Guarded by a build flag so production boots skip it. */
-    SD_LOGI(TAG, "entering provisioning console (SUDONIT_PROVISION_CONSOLE)");
-    sd_provision_repl(stdin, stdout);
+    /* Console reads are non-blocking until the UART driver is installed: fgets
+     * would see "no data" as end of input and the REPL would exit at once. */
+    esp_err_t ue = uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0);
+    if (ue != ESP_OK) {
+        SD_LOGE(TAG, "provisioning console: UART driver failed (0x%x)", (unsigned)ue);
+    } else {
+        esp_vfs_dev_uart_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+        SD_LOGI(TAG, "entering provisioning console (SUDONIT_PROVISION_CONSOLE)");
+        sd_provision_repl(stdin, stdout);
+    }
 #endif
 }

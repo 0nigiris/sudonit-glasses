@@ -24,6 +24,10 @@ DEFAULT_MODEL = os.environ.get("SUDONIT_AI_MODEL", "claude-opus-4-8")
 # Short cap: we want one or two spoken sentences, not a wall of text.
 MAX_TOKENS = 300
 
+# The glasses drop the link after 15 s of silence (SD_IO_TIMEOUT_MS), so give up
+# earlier and leave time to speak the error. No retries: they would overrun it.
+REQUEST_TIMEOUT_S = 12.0
+
 
 class AnthropicProvider(AIProvider):
     name = "anthropic"
@@ -35,7 +39,9 @@ class AnthropicProvider(AIProvider):
         if not os.environ.get("ANTHROPIC_API_KEY"):
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
         self.model = model
-        self._client = anthropic.Anthropic()
+        self._client = anthropic.Anthropic(
+            timeout=REQUEST_TIMEOUT_S, max_retries=0
+        )
 
     def analyze_image(
         self,

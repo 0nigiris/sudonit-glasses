@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import argparse
 import socket
+import threading
+import traceback
 
 from protocol import framing, messages
 
 from .audio import pcm_from_wav
 from .pipeline import Pipeline
+
+
+# A peer silent for this long is gone (the glasses send a turn without pauses).
+IDLE_TIMEOUT_S = 30
 
 
 def handle_connection(conn: socket.socket, pipeline: Pipeline) -> None:
@@ -82,7 +88,10 @@ def _process_and_reply(
     result = pipeline.run(
         image.data,
         media_type=image.media_type,
-        image_id=image.image_id,
+        # Connections run in parallel and firmware reuses one image_id, so the
+        # descriptor keeps their WAV files apart (and is recycled, so files don't
+        # pile up).
+        image_id=f"{image.image_id}-{conn.fileno()}",
         play=False,  # the glasses play the audio; the server need not
     )
     print(f"[server] {result.provider}/{result.model} in {result.latency_ms} ms: {result.text}")
@@ -106,6 +115,18 @@ def _process_and_reply(
         print("[server] no WAV produced (no TTS engine); skipping audio downlink")
 
 
+def _serve_client(conn: socket.socket, addr, pipeline: Pipeline) -> None:
+    """Run one connection; no failure in it may affect the others."""
+    print(f"[server] glasses connected from {addr}")
+    with conn:
+        conn.settimeout(IDLE_TIMEOUT_S)
+        try:
+            handle_connection(conn, pipeline)
+        except Exception:
+            traceback.print_exc()
+    print("[server] glasses disconnected")
+
+
 def serve(host: str, port: int) -> None:
     pipeline = Pipeline()
     print(f"[server] AI provider: {pipeline.provider.name}")
@@ -116,10 +137,11 @@ def serve(host: str, port: int) -> None:
         print(f"[server] listening on {host}:{port}")
         while True:
             conn, addr = srv.accept()
-            print(f"[server] glasses connected from {addr}")
-            with conn:
-                handle_connection(conn, pipeline)
-            print("[server] glasses disconnected")
+            # ponytail: one unbounded thread per client; cap it if the server
+            # ever faces more than a few devices on a trusted LAN.
+            threading.Thread(
+                target=_serve_client, args=(conn, addr, pipeline), daemon=True
+            ).start()
 
 
 def main() -> None:

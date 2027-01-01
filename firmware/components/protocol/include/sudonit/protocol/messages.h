@@ -45,11 +45,21 @@ sd_err_t sd_msg_send_image(sd_transport_t *t, const char *image_id,
 sd_err_t sd_msg_recv(sd_transport_t *t, sd_msg_type_t *type_out, char *text_out,
                      size_t text_cap);
 
+/* Consumer of audio downlink data, called once per chunk in order. `pcm` is
+ * 4-byte aligned and valid only during the call. An error aborts the transfer. */
+typedef sd_err_t (*sd_audio_chunk_fn)(void *ctx, const uint8_t *pcm, size_t len);
+
 /* Receive the body of an audio downlink (the `chunks` binary frames + audio_end)
- * after an audio_begin was classified by sd_msg_recv. The reassembled PCM is
- * written into `pcm` (must hold at least `size` bytes) and verified against
- * `sha_hex`. Returns SD_OK only if the count, size, and SHA-256 all match. */
+ * after an audio_begin was classified by sd_msg_recv, handing each chunk to
+ * `on_chunk` as it arrives. Memory use is one chunk regardless of `size`, which
+ * is what lets a board without PSRAM play a long answer.
+ *
+ * Chunks must arrive in `seq` order (TCP keeps the sender's order); at most
+ * `size` bytes are ever delivered. The SHA-256 can only be checked at the end, so
+ * a mismatch returns SD_ERR_IO after the data was already delivered. Returns
+ * SD_OK only if the order, count, size, and SHA-256 all match. */
 sd_err_t sd_msg_recv_audio_body(sd_transport_t *t, uint32_t chunks, uint32_t size,
-                                const char *sha_hex, uint8_t *pcm, size_t pcm_cap);
+                                const char *sha_hex, sd_audio_chunk_fn on_chunk,
+                                void *ctx);
 
 #endif /* SUDONIT_PROTOCOL_MESSAGES_H */

@@ -16,6 +16,7 @@ firmware/build/
 
 # ESP-IDF build output and generated config
 firmware/esp-idf/build/
+firmware/esp-idf/build-nopsram/
 firmware/esp-idf/sdkconfig
 firmware/esp-idf/sdkconfig.old
 firmware/esp-idf/managed_components/

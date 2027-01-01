@@ -98,12 +98,23 @@ tunable per transport.
 
 ### Reply
 
-After analysis the phone sends two control frames back:
+After analysis the phone sends the text, then the rendered speech:
 
 ```
 phone -> glasses:  {"type":"ai_response","text":"..."}   # for a display/log
-phone -> glasses:  {"type":"play_audio","content":"..."}  # speak it
+phone -> glasses:  {"type":"audio_begin","audio_id":"...","size":N,
+                    "chunks":K,"sha256":"...","format":"pcm_s16le",
+                    "sample_rate":22050,"channels":1}
+phone -> glasses:  [B] seq=0 | <PCM bytes>
+                   ...
+phone -> glasses:  {"type":"audio_end","audio_id":"..."}
 ```
+
+The glasses play each chunk as it arrives instead of buffering the utterance
+(about 44 KB per second of speech), so a board without PSRAM can play any length.
+This places two rules on the sender: chunks go out strictly in `seq` order, and
+each holds whole audio frames. The SHA-256 is checked after the last chunk, so a
+mismatch is reported once the audio has already been played.
 
 ---
 

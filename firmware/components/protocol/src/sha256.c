@@ -1,5 +1,5 @@
 /* Portable SHA-256 (FIPS 180-4). Processes full 64-byte blocks directly from
- * the input and pads only the final block(s), so it never copies the whole
+ * the input and buffers only a partial one, so it never copies the whole
  * message — important for multi-hundred-KB images on a constrained device.
  */
 #include "sudonit/protocol/sha256.h"
@@ -55,46 +55,76 @@ static void transform(uint32_t h[8], const uint8_t block[64]) {
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
 }
 
-void sd_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+void sd_sha256_init(sd_sha256_ctx_t *c) {
+    static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(c->h, iv, sizeof(iv));
+    c->total = 0;
+}
 
-    size_t full = len / 64;
-    for (size_t i = 0; i < full; ++i) {
-        transform(h, data + i * 64);
+void sd_sha256_update(sd_sha256_ctx_t *c, const uint8_t *data, size_t len) {
+    size_t used = (size_t)(c->total % 64);
+    c->total += len;
+    if (used > 0) {
+        size_t take = 64 - used < len ? 64 - used : len;
+        if (take > 0) {
+            memcpy(c->buf + used, data, take);
+        }
+        if (used + take < 64) {
+            return;
+        }
+        transform(c->h, c->buf);
+        data += take;
+        len -= take;
     }
-
-    /* Final block(s): remainder + 0x80 + zero pad + 64-bit big-endian bit len. */
-    uint8_t tail[128];
-    size_t rem = len - full * 64;
-    memcpy(tail, data + full * 64, rem);
-    tail[rem] = 0x80;
-    size_t pad_to = (rem < 56) ? 64 : 128;
-    memset(tail + rem + 1, 0, pad_to - rem - 1);
-    uint64_t bits = (uint64_t)len * 8;
-    for (int i = 0; i < 8; ++i) {
-        tail[pad_to - 1 - i] = (uint8_t)(bits >> (8 * i));
+    for (; len >= 64; data += 64, len -= 64) {
+        transform(c->h, data);
     }
-    transform(h, tail);
-    if (pad_to == 128) {
-        transform(h, tail + 64);
-    }
-
-    for (int i = 0; i < 8; ++i) {
-        out[i * 4] = (uint8_t)(h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)h[i];
+    if (len > 0) {
+        memcpy(c->buf, data, len);
     }
 }
 
-void sd_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+static void sha256_final(sd_sha256_ctx_t *c, uint8_t out[32]) {
+    /* 0x80 + zero pad + 64-bit big-endian bit length, ending on a block. */
+    uint8_t tail[72] = {0x80};
+    size_t used = (size_t)(c->total % 64);
+    size_t pad = (used < 56 ? 56 : 120) - used;
+    uint64_t bits = c->total * 8;
+    for (int i = 0; i < 8; ++i) {
+        tail[pad + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
+    }
+    sd_sha256_update(c, tail, pad + 8);
+
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4] = (uint8_t)(c->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)c->h[i];
+    }
+}
+
+void sd_sha256_final_hex(sd_sha256_ctx_t *c, char out_hex[65]) {
     static const char hex[] = "0123456789abcdef";
     uint8_t digest[32];
-    sd_sha256(data, len, digest);
+    sha256_final(c, digest);
     for (int i = 0; i < 32; ++i) {
         out_hex[i * 2] = hex[digest[i] >> 4];
         out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
     }
     out_hex[64] = '\0';
+}
+
+void sd_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    sd_sha256_ctx_t c;
+    sd_sha256_init(&c);
+    sd_sha256_update(&c, data, len);
+    sha256_final(&c, out);
+}
+
+void sd_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    sd_sha256_ctx_t c;
+    sd_sha256_init(&c);
+    sd_sha256_update(&c, data, len);
+    sd_sha256_final_hex(&c, out_hex);
 }

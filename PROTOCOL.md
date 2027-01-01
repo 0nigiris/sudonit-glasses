@@ -183,6 +183,29 @@ rules. Transport: Wi-Fi for image/audio data, BLE for control (see DECISIONS.md)
 
 ---
 
+## Audio Begin / Audio End
+
+Rendered speech (16-bit PCM), sent as binary chunks between two control messages.
+See TRANSPORT.md for the chunk rules.
+
+{
+"type": "audio_begin",
+"audio_id": "123",
+"size": 88200,
+"chunks": 22,
+"sha256": "<hex>",
+"format": "pcm_s16le",
+"sample_rate": 22050,
+"channels": 1
+}
+
+{
+"type": "audio_end",
+"audio_id": "123"
+}
+
+---
+
 ## Stop Audio
 
 {

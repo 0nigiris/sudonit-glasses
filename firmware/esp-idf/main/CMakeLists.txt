@@ -41,7 +41,8 @@ idf_component_register(
         esp_wifi
         esp_netif
         esp_event
-        driver)
+        driver
+        vfs)
 
 # Optional bring-up/recovery features, off by default so production boots are
 # unaffected. Enable from the command line, e.g.

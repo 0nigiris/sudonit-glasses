@@ -59,6 +59,13 @@ sd_err_t sd_audio_init(uint32_t sample_rate, uint8_t channels) {
     teardown();
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    /* Without this the DMA ring replays its last buffers forever once the answer
+     * ends (or Wi-Fi stalls); with it the amp gets silence. */
+    chan_cfg.auto_clear = true;
+    /* PCM is played as it arrives, so this ring is the jitter buffer: 8 * 480
+     * frames = 174 ms at 22050 Hz. Raise it if speech stutters on real Wi-Fi. */
+    chan_cfg.dma_desc_num = 8;
+    chan_cfg.dma_frame_num = 480;
     if (i2s_new_channel(&chan_cfg, &s_tx, NULL) != ESP_OK) {
         return SD_ERR_IO;
     }

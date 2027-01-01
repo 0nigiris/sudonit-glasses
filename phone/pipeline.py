@@ -10,6 +10,7 @@ bytes into `Pipeline.run`.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,8 +63,15 @@ class Pipeline:
             text = "Sorry, I couldn't read that image."
             provider, model = "validator", "invalid-image"
             print(f"[pipeline] rejected image '{image_id}': {exc}")
+        except Exception as exc:  # any provider: network, rate limit, bad key...
+            # The wearer has no screen: an outage must be spoken, not raised.
+            text = "Sorry, I couldn't reach the assistant. Please try again."
+            provider, model = self.provider.name, "error"
+            print(f"[pipeline] AI provider failed: {type(exc).__name__}: {exc}")
 
-        wav_path = self.output_dir / f"{image_id}.wav"
+        # image_id comes from the network: never let it choose the directory.
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(image_id))[:64] or "capture"
+        wav_path = self.output_dir / f"{safe_id}.wav"
         audio_path = self.tts.synthesize(text, wav_path)
         audio_played = self.tts.play(audio_path) if play else False
 

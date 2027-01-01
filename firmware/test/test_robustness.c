@@ -310,6 +310,111 @@ static sd_err_t recv_begin(sd_transport_t *device, char *json, size_t cap) {
     return err;
 }
 
+/* Collects what the receiver delivers, so tests can check it. */
+struct sink {
+    uint8_t data[16384];
+    size_t len;
+    size_t max_chunk;
+};
+
+static sd_err_t collect(void *ctx, const uint8_t *pcm, size_t len) {
+    struct sink *s = ctx;
+    if (len > sizeof(s->data) - s->len) {
+        return SD_ERR_NO_MEM;
+    }
+    memcpy(s->data + s->len, pcm, len);
+    s->len += len;
+    if (len > s->max_chunk) {
+        s->max_chunk = len;
+    }
+    return SD_OK;
+}
+
+static sd_err_t refuse(void *ctx, const uint8_t *pcm, size_t len) {
+    (void)pcm;
+    (void)len;
+    ++*(int *)ctx;
+    return SD_ERR_UNSUPPORTED;
+}
+
+/* The utterance reaches the sink intact, in order, one chunk at a time. */
+static void test_audio_body_streams_in_order(void) {
+    struct wire w;
+    if (wire_open(&w) != 0) return;
+
+    uint8_t pcm[10000];
+    for (size_t i = 0; i < sizeof(pcm); ++i) pcm[i] = (uint8_t)(i * 7 + i / 256);
+    char sha[65];
+    sd_sha256_hex(pcm, sizeof(pcm), sha);
+    for (uint32_t s = 0; s < 3; ++s) {
+        size_t start = (size_t)s * SD_CHUNK_SIZE;
+        send_chunk(w.b, s, pcm + start, s < 2 ? SD_CHUNK_SIZE : sizeof(pcm) - start);
+    }
+    send_end(w.b);
+
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 3, sizeof(pcm), sha, collect, &out) == SD_OK,
+          "audio body streams");
+    CHECK(out.len == sizeof(pcm) && memcmp(out.data, pcm, sizeof(pcm)) == 0,
+          "streamed audio is intact");
+    CHECK(out.max_chunk == SD_CHUNK_SIZE, "delivered one chunk at a time");
+    wire_close(&w);
+}
+
+/* A failing speaker aborts the transfer and its error is reported. */
+static void test_audio_body_sink_error_aborts(void) {
+    struct wire w;
+    if (wire_open(&w) != 0) return;
+    uint8_t pcm[8] = {0};
+    char sha[65];
+    sd_sha256_hex(pcm, sizeof(pcm), sha);
+    send_chunk(w.b, 0, pcm, 4);
+    send_chunk(w.b, 1, pcm + 4, 4);
+    int calls = 0;
+    CHECK(sd_msg_recv_audio_body(w.a, 2, sizeof(pcm), sha, refuse, &calls) ==
+              SD_ERR_UNSUPPORTED && calls == 1,
+          "sink error aborts the transfer");
+    wire_close(&w);
+}
+
+/* A peer sending more than it announced must not reach the speaker. */
+static void test_audio_body_excess_data(void) {
+    struct wire w;
+    if (wire_open(&w) != 0) return;
+    uint8_t pcm[100] = {0};
+    char sha[65];
+    sd_sha256_hex(pcm, 50, sha);
+    send_chunk(w.b, 0, pcm, sizeof(pcm));
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 1, 50, sha, collect, &out) == SD_ERR_IO &&
+              out.len == 0,
+          "excess audio data is rejected before delivery");
+    wire_close(&w);
+}
+
+/* Incremental hashing equals one-shot for any split, including the padding
+ * boundaries (55/56/63/64). The one-shot digest itself is pinned to known
+ * vectors in test_protocol.c and to hashlib by the interop test. */
+static void test_sha256_incremental(void) {
+    uint8_t data[200];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)(i * 11);
+    int ok = 1;
+    for (size_t len = 0; len <= sizeof(data); ++len) {
+        char want[65], got[65];
+        sd_sha256_hex(data, len, want);
+        for (size_t step = 1; step <= 130; ++step) {
+            sd_sha256_ctx_t c;
+            sd_sha256_init(&c);
+            for (size_t i = 0; i < len; i += step) {
+                sd_sha256_update(&c, data + i, len - i < step ? len - i : step);
+            }
+            sd_sha256_final_hex(&c, got);
+            ok &= strcmp(want, got) == 0;
+        }
+    }
+    CHECK(ok, "incremental SHA-256 matches one-shot");
+}
+
 static void test_audio_body_bad_sha(void) {
     struct wire w;
     if (wire_open(&w) != 0) return;
@@ -332,9 +437,8 @@ static void test_audio_body_bad_sha(void) {
 
     char begin[512];
     CHECK(recv_begin(w.a, begin, sizeof(begin)) == SD_OK, "classify audio_begin");
-    uint8_t out[6000];
-    CHECK(sd_msg_recv_audio_body(w.a, chunks, sizeof(pcm), wrong_sha, out,
-                                 sizeof(out)) == SD_ERR_IO,
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, chunks, sizeof(pcm), wrong_sha, collect, &out) == SD_ERR_IO,
           "audio body rejects a SHA mismatch");
     wire_close(&w);
 }
@@ -363,9 +467,8 @@ static void test_audio_body_chunk_corruption(void) {
 
     char begin[512];
     CHECK(recv_begin(w.a, begin, sizeof(begin)) == SD_OK, "classify audio_begin");
-    uint8_t out[6000];
-    CHECK(sd_msg_recv_audio_body(w.a, chunks, sizeof(pcm), sha, out,
-                                 sizeof(out)) == SD_ERR_IO,
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, chunks, sizeof(pcm), sha, collect, &out) == SD_ERR_IO,
           "audio body detects single-byte chunk corruption via SHA");
     wire_close(&w);
 }
@@ -378,10 +481,10 @@ static void test_audio_body_runt_chunk(void) {
     uint8_t runt[2] = {0, 0};
     sd_frame_send(w.b, SD_KIND_BINARY, runt, sizeof(runt));
 
-    uint8_t out[16];
+    struct sink out = {0};
     char sha[65];
     sd_sha256_hex((const uint8_t *)"", 0, sha);
-    CHECK(sd_msg_recv_audio_body(w.a, 1, 0, sha, out, sizeof(out)) == SD_ERR_IO,
+    CHECK(sd_msg_recv_audio_body(w.a, 1, 0, sha, collect, &out) == SD_ERR_IO,
           "audio body rejects a runt (<4 byte) binary chunk");
     wire_close(&w);
 }
@@ -399,19 +502,16 @@ static void test_audio_body_out_of_range_seq(void) {
      * (seq * CHUNK_SIZE) lands far past the destination buffer. */
     send_chunk(w.b, 1000, pcm, sizeof(pcm));
 
-    uint8_t out[100];
-    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm), sha, out, sizeof(out)) ==
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm), sha, collect, &out) ==
               SD_ERR_IO,
           "audio body rejects an out-of-range sequence number (no overflow)");
     wire_close(&w);
 }
 
-/* Guards the 64-bit offset math in sd_msg_recv_audio_body. seq = 2^20 makes
- * seq * SD_CHUNK_SIZE (= 2^32) wrap to 0 in 32-bit size_t arithmetic — on the
- * ESP32 the old code would have computed offset 0, passed the bounds check, and
- * written the chunk to the wrong place. The destination buffer is deliberately
- * larger than one chunk so a wrapped offset of 0 would *not* be caught by the
- * size check alone; only honest 64-bit math rejects it. Must be SD_ERR_IO. */
+/* seq = 2^20 makes seq * SD_CHUNK_SIZE wrap to 0 in 32-bit arithmetic, which once
+ * defeated a bounds check on the ESP32. Chunks are now accepted strictly in
+ * order, so it must be refused without delivering anything. */
 static void test_audio_body_seq_offset_overflow(void) {
     struct wire w;
     if (wire_open(&w) != 0) return;
@@ -423,8 +523,8 @@ static void test_audio_body_seq_offset_overflow(void) {
 
     send_chunk(w.b, 1u << 20, pcm, sizeof(pcm)); /* seq*4096 == 2^32 (wraps on 32-bit) */
 
-    uint8_t out[8192]; /* > one chunk, so a wrapped offset of 0 would fit */
-    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm), sha, out, sizeof(out)) ==
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm), sha, collect, &out) ==
               SD_ERR_IO,
           "audio body rejects a sequence number that overflows 32-bit offset math");
     wire_close(&w);
@@ -443,9 +543,8 @@ static void test_audio_body_size_mismatch(void) {
     send_chunk(w.b, 0, pcm, sizeof(pcm));
     send_end(w.b);
 
-    uint8_t out[256];
-    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm) + 50, sha, out,
-                                 sizeof(out)) == SD_ERR_IO,
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 1, sizeof(pcm) + 50, sha, collect, &out) == SD_ERR_IO,
           "audio body rejects a declared/actual size mismatch");
     wire_close(&w);
 }
@@ -462,8 +561,8 @@ static void test_audio_body_short_stream_times_out(void) {
     /* Advertise 3 chunks but send only one, then stop sending. */
     send_chunk(w.b, 0, pcm, sizeof(pcm));
 
-    uint8_t out[256];
-    CHECK(sd_msg_recv_audio_body(w.a, 3, sizeof(pcm), sha, out, sizeof(out)) ==
+    struct sink out = {0};
+    CHECK(sd_msg_recv_audio_body(w.a, 3, sizeof(pcm), sha, collect, &out) ==
               SD_ERR_TIMEOUT,
           "audio body times out (not hangs) when chunks are missing");
     wire_close(&w);
@@ -480,6 +579,10 @@ int main(void) {
     test_framing_roundtrip_property();
     test_recv_large_ai_response();
 
+    test_sha256_incremental();
+    test_audio_body_streams_in_order();
+    test_audio_body_sink_error_aborts();
+    test_audio_body_excess_data();
     test_audio_body_bad_sha();
     test_audio_body_chunk_corruption();
     test_audio_body_runt_chunk();

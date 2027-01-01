@@ -1,0 +1,4 @@
+# The rule set is explicit because ruff's defaults change between releases, and
+# CI installs the latest one. These are pycodestyle errors and Pyflakes.
+[lint]
+select = ["E4", "E7", "E9", "F"]

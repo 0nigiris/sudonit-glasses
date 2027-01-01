@@ -13,12 +13,14 @@ regardless of whether espeak is installed on the dev box.
 
 import socket
 import threading
+import time
 import wave
 from pathlib import Path
 
 from phone.audio import TextToSpeech
 from phone.pipeline import Pipeline
 from phone.ai import StubProvider
+from phone import server as phone_server
 from phone.server import handle_connection
 from protocol import framing, messages
 from tools.make_sample_image import make_png
@@ -114,3 +116,54 @@ def test_server_rejects_corrupt_image(tmp_path):
         server.join(timeout=5)
 
     assert "couldn't read" in ai_text.lower()
+
+
+class BrokenProvider(StubProvider):
+    def analyze_image(self, *args, **kwargs):
+        raise RuntimeError("529 overloaded")
+
+
+def test_provider_failure_is_spoken_and_id_cannot_escape(tmp_path):
+    """An AI outage becomes a spoken answer, and an image_id from the network
+    cannot place files outside the output directory."""
+    out = tmp_path / "run"
+    result = Pipeline(provider=BrokenProvider(), tts=FakeTTS(), output_dir=out).run(
+        b"x", media_type="image/x-mock-rgb", image_id="../../escaped", play=False
+    )
+    assert "couldn't reach" in result.text
+    assert result.audio_path.resolve().parent == out.resolve()
+
+
+def test_one_client_cannot_block_or_kill_the_server(monkeypatch):
+    """A silent client and a crashing handler both leave the server serving."""
+    real = phone_server.handle_connection
+    calls = []
+
+    def flaky(conn, pipeline):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("bug in handler")
+        real(conn, pipeline)
+
+    monkeypatch.setattr(phone_server, "handle_connection", flaky)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    threading.Thread(
+        target=phone_server.serve, args=("127.0.0.1", port), daemon=True
+    ).start()
+
+    def connect():
+        for _ in range(100):
+            try:
+                return socket.create_connection(("127.0.0.1", port), timeout=5)
+            except ConnectionRefusedError:
+                time.sleep(0.02)
+        raise AssertionError("server did not start")
+
+    with connect() as crashed:
+        assert crashed.recv(1) == b""  # its handler raised; only it is closed
+    with connect(), connect() as active:  # the first one stays silent
+        messages.send_control(active, {"type": "ping"})
+        _, payload = framing.recv_frame(active)
+    assert messages.decode_control(payload)["type"] == "pong"
